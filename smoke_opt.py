@@ -26,8 +26,21 @@ ATM_STRIKE_WINDOW = int(os.getenv("FILTER_ATM_STRIKE_WINDOW", "3"))  # strikes e
 
 # ---- Imports from local project ---------------------------------------------
 # We use your existing async IBKR connect helpers to avoid event-loop clashes.
-from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr
+from ibkr_connect import async_connect_ibkr
 from ib_insync import IB, Stock, Option, util
+
+# --- Tickers config (from .env) ---
+import os
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass  # ok if python-dotenv isn't installed; OS env still works
+
+DEFAULT_TICKERS = os.getenv("DEFAULT_TICKERS", "BHP,CSL,CBA")
+TICKERS = [t.strip() for t in DEFAULT_TICKERS.split(",") if t.strip()]
+print(f"[cfg] TICKERS={TICKERS}")  # debug visibility
+
 
 # ---- Helpers ----------------------------------------------------------------
 def pct_spread(bid: Optional[float], ask: Optional[float]) -> Optional[float]:
@@ -168,6 +181,8 @@ async def main_async():
     symbols = os.getenv("DEFAULT_TICKERS", "BHP,CSL,CBA").split(",")
     symbols = [s.strip().upper() for s in symbols if s.strip()]
     ib = await async_connect_ibkr(readonly=True)
+    print(f"[cfg] Symbols from .env: {symbols}")
+
     try:
         print("🧪 Starting Options (.E) filtered smoke…")
         all_rows: List[dict] = []
@@ -192,7 +207,7 @@ async def main_async():
         # Summary line for quick scanning
         print(f"\n📦 Total eligible rows: {len(all_rows)}")
     finally:
-        await async_disconnect_ibkr(ib)
+        ib.disconnect()
 
 # We intentionally avoid asyncio.run() to prevent "loop already running".
 if __name__ == "__main__":

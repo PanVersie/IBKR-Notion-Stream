@@ -1,105 +1,46 @@
-# ibkr_connect.py
-"""
-Unified IBKR connection helpers.
-
-Use `async_connect_ibkr` inside async code (e.g., run.py → main.run_once()).
-Use `connect_ibkr` only from quick, standalone/synchronous scripts.
-
-Why both?
-- Async: avoids "event loop is already running" errors on Python 3.14 + ib_insync.
-- Sync: convenient for one-liners / smoke tests from the shell.
-"""
-
-from __future__ import annotations
+# --- keep your imports above ---
+# from __future__ import annotations  # must be at very top of file
 
 import asyncio
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
-
-
-
-
-import logging
-from typing import Optional
-
 from ib_insync import IB
 
-# Pull defaults from config; fall back to typical TWS paper settings if missing.
-try:
-    from config import IB_HOST, IB_PORT, IB_CLIENT_ID  # type: ignore
-except Exception:
-    IB_HOST = "127.0.0.1"      # TWS/Gateway host
-    IB_PORT = 7496             # TWS paper trading socket
-    IB_CLIENT_ID = 18          # Any integer; keep stable for session re-use
-
-log = logging.getLogger("ibkr_connect")
-
-
-# ---------------------------
-# ASYNC (preferred in pipeline)
-# ---------------------------
 async def async_connect_ibkr(
-    host: Optional[str] = None,
-    port: Optional[int] = None,
-    client_id: Optional[int] = None,
+    host: str = "127.0.0.1",
+    port: int = 7497,
+    client_id: int = 19,
     readonly: bool = True,
 ) -> IB:
     """
-    Async connect that plays nicely with Python 3.14+ and ib_insync/eventkit.
-
-    Use this inside your async run loop (e.g., main.run_once()).
+    Connect to TWS/IB Gateway with tolerant timeouts.
+    - Retries once if connectAsync times out
+    - Forces delayed data type when readonly=True
     """
-    h = host or IB_HOST
-    p = port or int(IB_PORT)
-    cid = client_id or int(IB_CLIENT_ID)
-
     ib = IB()
-    log.info("Connecting to IBKR (host=%s, port=%s, clientId=%s, readonly=%s)", h, p, cid, readonly)
-    await ib.connectAsync(h, p, clientId=cid, readonly=readonly)
-    log.info("Connected to IBKR%s", " (read-only)" if readonly else "")
+    ib.RequestTimeout = 30  # seconds (default is 10)
+
+    async def _try_connect() -> None:
+        await ib.connectAsync(host, port, clientId=client_id, readonly=readonly)
+
+    try:
+        await _try_connect()
+    except asyncio.TimeoutError:
+        # If we timed out but connection actually succeeded, continue
+        if ib.isConnected():
+            print("⚠️ connectAsync timed out but connection is up; continuing.")
+        else:
+            print("⏳ connect timed out — retrying once...")
+            try:
+                await ib.disconnect()
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+            await _try_connect()
+
+    if not ib.isConnected():
+        raise RuntimeError("Failed to connect to IBKR API.")
+
+    # Use delayed-frozen data when we’re in read-only mode (no live market data)
+    if readonly:
+        ib.reqMarketDataType(4)  # 1=real-time, 2=frozen, 3=delayed, 4=delayed-frozen
+
     return ib
-
-
-async def async_disconnect_ibkr(ib: IB) -> None:
-    """Async disconnect (safe in an async flow)."""
-    if ib and ib.isConnected():
-        log.info("Disconnecting from IBKR")
-        ib.disconnect()
-        log.info("Disconnected from IBKR")
-
-
-# --------------------------------
-# SYNC (for quick shell smoke tests)
-# --------------------------------
-def connect_ibkr(
-    host: Optional[str] = None,
-    port: Optional[int] = None,
-    client_id: Optional[int] = None,
-    readonly: bool = True,
-) -> IB:
-    """
-    Synchronous connect helper.
-    ONLY use this from standalone scripts/REPL.
-
-    If you call this inside an already-running event loop, ib_insync will throw:
-      RuntimeError: This event loop is already running
-    """
-    h = host or IB_HOST
-    p = port or int(IB_PORT)
-    cid = client_id or int(IB_CLIENT_ID)
-
-    ib = IB()
-    log.info("Connecting to IBKR (host=%s, port=%s, clientId=%s, readonly=%s)", h, p, cid, readonly)
-    ib.connect(h, p, clientId=cid, readonly=readonly)  # uses ib_insync's internal runner
-    log.info("Connected to IBKR%s", " (read-only)" if readonly else "")
-    return ib
-
-
-def disconnect_ibkr(ib: IB) -> None:
-    """Synchronous disconnect (for standalone scripts)."""
-    if ib and ib.isConnected():
-        log.info("Disconnecting from IBKR")
-        ib.disconnect()
-        log.info("Disconnected from IBKR")
