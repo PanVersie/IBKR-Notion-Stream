@@ -1,0 +1,15 @@
+# Stage all changes
+git add -A
+
+# Commit with generic sync message
+git commit -m "Sync local changes"
+
+# Push to GitHub (optional)
+git push
+
+_________________________________________________________________________________________________
+
+git status              			# See which files are M/U, current branch, etc.
+git add -A              			# Stage all modified/new/deleted files
+git commit -m "Update IBKR–Notion code"   	# Save a snapshot locally
+git push                			# Send commits to GitHub
