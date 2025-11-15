@@ -1,26 +1,23 @@
-# smoke_snap.py — async-safe IBKR → Notion snapshot smoke test
+# smoke_snap.py
+
 import asyncio
+# Fix for Python 3.14 + ib_insync
+asyncio.set_event_loop(asyncio.new_event_loop())
 
-# Create & set event loop before importing ib_insync
-loop = asyncio.new_event_loop()
-asyncio.set_event_loop(loop)
-
-from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr
+from ib_insync import IB
 from ibkr_marketdata import fetch_snapshot_rows
-from notion_sync import upsert_rows
 from config import DEFAULT_TICKERS
 
-async def main_async():
-    print("🌡️  Starting Market Snapshots smoke test…")
-    ib = await async_connect_ibkr()
-    try:
-        rows = await fetch_snapshot_rows(ib, symbols=DEFAULT_TICKERS)
-        print(f"📦 fetched {len(rows)} rows:", rows)
-    finally:
-        await async_disconnect_ibkr(ib)
 
-    result = upsert_rows(rows)
-    print("📝 Notion snapshot sync:", result)
+async def main():
+    ib = IB()
+    ib.connect("127.0.0.1", 4002, clientId=77, readonly=True)
+
+    rows = await fetch_snapshot_rows(ib, DEFAULT_TICKERS)
+    print(rows)
+
+    ib.disconnect()
+
 
 if __name__ == "__main__":
-    asyncio.run(main_async())
+    asyncio.run(main())

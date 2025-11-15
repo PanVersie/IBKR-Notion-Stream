@@ -1,4 +1,4 @@
-# ibkr_marketdata.py  — REPLACE ENTIRE FILE
+# ibkr_marketdata.py
 import asyncio
 from datetime import timezone, datetime
 from typing import Iterable, List, Dict
