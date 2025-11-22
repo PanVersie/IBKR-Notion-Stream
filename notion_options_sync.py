@@ -7,13 +7,11 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-
 def _get_client() -> Client:
     token = os.getenv("NOTION_API_KEY")
     if not token:
         raise RuntimeError("NOTION_API_KEY not set in .env")
     return Client(auth=token)
-
 
 def upsert_option_rows(option_rows: List[Dict[str, Any]]) -> Dict[str, int]:
     """
@@ -22,10 +20,9 @@ def upsert_option_rows(option_rows: List[Dict[str, Any]]) -> Dict[str, int]:
     notion = _get_client()
 
     options_db_id = os.getenv("NOTION_OPTIONS_DB_ID")
-    snapshot_db_id = os.getenv("NOTION_DATABASE_ID")
 
-    if not options_db_id or not snapshot_db_id:
-        raise RuntimeError("Missing NOTION_OPTIONS_DB_ID or NOTION_DATABASE_ID in .env")
+    if not options_db_id:
+        raise RuntimeError("Missing NOTION_OPTIONS_DB_ID in .env")
 
     created = 0
     skipped = 0
@@ -48,7 +45,7 @@ def upsert_option_rows(option_rows: List[Dict[str, Any]]) -> Dict[str, int]:
 
             properties = {
                 "Name": {"title": [{"text": {"content": title_text}}]},
-                "Underlying": {"relation": [{"id": snapshot_db_id}]},
+                # We'll wire the Underlying relation later once we have the page IDs
                 "Strike": {"number": strike or 0},
                 "Type": {"select": {"name": right}},
                 "Expiry": {"date": {"start": expiry}} if expiry else {},
