@@ -1,17 +1,24 @@
 # option_chain.py
 #
-# Build ONE option-row (ATM-ish) for the first ASX symbol.
-# This is deliberately simple – just to prove the Notion options DB path.
+# Full rewritten version with Pan's strict ASX filter rules.
+# Built for IBKR option chain snapshots, delayed or live.
 
 from datetime import datetime, timezone
 import logging
+from typing import Optional, Dict, Any
+
 from ib_insync import Stock, Option
+from filters import allow_contract
 
 logger = logging.getLogger(__name__)
 
 ASX_EXCHANGE = "ASX"
 ASX_CURRENCY = "AUD"
 
+
+# ----------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------
 
 def _make_asx_stock(symbol: str) -> Stock:
     return Stock(
@@ -24,117 +31,160 @@ def _make_asx_stock(symbol: str) -> Stock:
 
 async def _get_opt_params_with_fallback(ib, symbol: str):
     """
-    What IBKR chat told you:
-
-    - try raw symbol first (STK)
-    - if nothing comes back, try "<symbol>.E" as OPT
-
-    This is now baked in.
+    Fallback logic:
+    1. Try STK + raw symbol
+    2. Try OPT + "<symbol>.E"
+    3. Return (resolved_symbol, secDefParamsList)
     """
-    # 1) try as equity
+    # 1) Raw equity
     params = await ib.reqSecDefOptParamsAsync(symbol, "", "STK", 0)
     if params:
         return symbol, params
 
-    # 2) try the .E class
+    # 2) .E class
     opt_symbol = f"{symbol}.E"
     params = await ib.reqSecDefOptParamsAsync(opt_symbol, "", "OPT", 0)
     if params:
         return opt_symbol, params
 
-    # 3) total failure
+    # 3) Failure
     return None, []
 
 
-async def fetch_atm_option_row(ib, symbol: str) -> dict | None:
-    """
-    Return a dict ready for notion_options_sync.upsert_option_rows([...])
+# ----------------------------------------------------------
+# Main function
+# ----------------------------------------------------------
 
-    If we can't resolve an option family, return None.
+async def fetch_atm_option_row(ib, symbol: str) -> Optional[Dict[str, Any]]:
     """
-    # qualify underlying first (MUST be async)
+    Fetch ONE ATM-ish option row for the given ASX symbol.
+    Returns None if:
+        - no option family exists
+        - no strikes/expiries
+        - filter rejects the contract
+    """
+
+    # ---- Qualify underlying -------------------------------------------------
     stk = _make_asx_stock(symbol)
     await ib.qualifyContractsAsync(stk)
 
-    # get option families, with .E fallback
+    # Request the underlying MKT data to infer underlying_price
+    tk_under = ib.reqMktData(stk, "", False, False)
+    await ib.sleep(0.8)
+
+    underlying_price = tk_under.last if tk_under.last is not None else None
+    if underlying_price is None:
+        logger.warning("[option_chain] No underlying price for %s", symbol)
+        return None
+
+    # ---- Get option family --------------------------------------------------
     resolved_sym, params_list = await _get_opt_params_with_fallback(ib, symbol)
     if not params_list:
         logger.warning(
-            "[option_chain] no option params for %s (tried %s and %s.E)",
-            symbol,
-            symbol,
-            symbol,
+            "[option_chain] No option params for %s (tried %s and %s.E)",
+            symbol, symbol, symbol,
         )
+        ib.cancelMktData(stk)
         return None
 
-    # pick the first params block
-    p = params_list[0]
+    p = params_list[0]  # take the first secDef block
 
-    # choose a near expiry + strike in the middle
-    # IBKR gives: expirations (set[str]), strikes (list[float])
     expiries = sorted(list(p.expirations))
     strikes = sorted(list(p.strikes))
 
     if not expiries or not strikes:
-        logger.warning("[option_chain] no expiries/strikes for %s", resolved_sym)
+        logger.warning("[option_chain] No expiries/strikes for %s", resolved_sym)
+        ib.cancelMktData(stk)
         return None
 
+    # ---- Pick earliest expiry + ATM-ish strike ------------------------------
     expiry = expiries[0]  # earliest
     mid_idx = len(strikes) // 2
-    strike = strikes[mid_idx]
+    strike = float(strikes[mid_idx])
 
-    # build the option contract (let's do CALL for now)
+    # Convert "YYYY-MM-DD" → "YYYYMMDD"
+    expiry_ib = expiry.replace("-", "")
+
+    # ---- Build option contract (CALL for now) -------------------------------
     opt = Option(
-        symbol=symbol,  # underlying symbol stays clean
-        lastTradeDateOrContractMonth=expiry.replace("-", ""),  # 2025-02-20 -> 20250220
-        strike=float(strike),
-        right="C",
+        symbol=symbol,
+        lastTradeDateOrContractMonth=expiry_ib,
+        strike=strike,
+        right="C",                    # CALL only for now
         exchange=ASX_EXCHANGE,
         currency=ASX_CURRENCY,
         tradingClass=p.tradingClass,
     )
 
-    # qualify the option too
     await ib.qualifyContractsAsync(opt)
 
-    # request option market data
-    ticker = ib.reqMktData(opt, "", False, False)
+    # ---- Get option tick -----------------------------------------------
+    tk_opt = ib.reqMktData(opt, "", False, False)
     await ib.sleep(1.0)
 
-    # collect fields
-    bid = float(ticker.bid) if ticker.bid is not None else float("nan")
-    ask = float(ticker.ask) if ticker.ask is not None else float("nan")
-    last = float(ticker.last) if ticker.last is not None else float("nan")
+    bid = float(tk_opt.bid) if tk_opt.bid is not None else None
+    ask = float(tk_opt.ask) if tk_opt.ask is not None else None
+    last = float(tk_opt.last) if tk_opt.last is not None else None
 
-    # greeks might be missing on delayed data – guard everything
-    delta = float(ticker.modelGreeks.delta) if getattr(ticker, "modelGreeks", None) and ticker.modelGreeks.delta is not None else float("nan")
-    gamma = float(ticker.modelGreeks.gamma) if getattr(ticker, "modelGreeks", None) and ticker.modelGreeks.gamma is not None else float("nan")
-    vega = float(ticker.modelGreeks.vega) if getattr(ticker, "modelGreeks", None) and ticker.modelGreeks.vega is not None else float("nan")
-    theta = float(ticker.modelGreeks.theta) if getattr(ticker, "modelGreeks", None) and ticker.modelGreeks.theta is not None else float("nan")
-    iv = float(ticker.modelGreeks.impliedVol) if getattr(ticker, "modelGreeks", None) and ticker.modelGreeks.impliedVol is not None else float("nan")
+    # Greeks may not be available (delayed data)
+    greeks = getattr(tk_opt, "modelGreeks", None)
+    delta = float(greeks.delta) if greeks and greeks.delta is not None else None
+    gamma = float(greeks.gamma) if greeks and greeks.gamma is not None else None
+    vega = float(greeks.vega) if greeks and greeks.vega is not None else None
+    theta = float(greeks.theta) if greeks and greeks.theta is not None else None
+    iv = float(greeks.impliedVol) if greeks and greeks.impliedVol is not None else None
 
-    ib.cancelMktData(opt)
+    # ---- Apply your strict filters ------------------------------------------
+    # OI/Vol placeholders for now (IBKR doesn't supply them in snapshot)
+    oi = 0
+    vol = 0
 
-    # map to your Notion columns (the ones in your screenshot)
+    if not allow_contract(
+        underlying_price=underlying_price,
+        bid=bid,
+        ask=ask,
+        open_interest=oi,
+        volume=vol,
+        expiry=expiry,
+        contract_type="C",
+    ):
+        logger.info("[option_chain] Filter rejected %s %s %sC", symbol, expiry, strike)
+        ib.cancelMktData(stk)
+        ib.cancelMktData(opt)
+        return None
+
+    # ---- Prepare row for Notion --------------------------------------------
+    now_iso = datetime.now(timezone.utc).isoformat()
+
     row = {
         "Name": f"{symbol} {expiry} {strike}C",
         "Underlying": symbol,
-        "Type": "Call",          # select
-        "Strike": float(strike),
-        "Expiry": expiry,        # notion_options_sync will convert
+        "Type": "Call",
+        "Strike": strike,
+        "Expiry": expiry,
         "Bid": bid,
         "Ask": ask,
         "Delta": delta,
         "Gamma": gamma,
-        "Vega": vega,
+        "Vega": vga,
         "Theta": theta,
         "Implied Volatility": iv,
-        "Last Updated": datetime.now(timezone.utc).isoformat(),
-        # the following are in your DB but we may leave blank / 0 for now:
-        "Open Interest": 0,
-        "Daily Volume": 0,
+        "Last Price": last,
+        "Last Updated": now_iso,
+        "Open Interest": oi,
+        "Daily Volume": vol,
+        "Underlying Price": underlying_price,
         "Source": "IBKR",
+        "ConId": opt.conId,
     }
 
-    logger.info("[option_chain] built option row for %s → %s", symbol, row["Name"])
+    # ---- Cleanup ------------------------------------------------------------
+    ib.cancelMktData(stk)
+    ib.cancelMktData(opt)
+
+    logger.info(
+        "[option_chain] Built option row for %s → %s",
+        symbol, row["Name"]
+    )
+
     return row
