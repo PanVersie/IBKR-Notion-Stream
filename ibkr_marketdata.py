@@ -1,9 +1,8 @@
 # ibkr_marketdata.py
-import asyncio
 from datetime import timezone, datetime
 from typing import Iterable, List, Dict
 
-from ib_insync import IB, Stock, util
+from ib_insync import IB, Stock
 
 
 def _nn(x):
@@ -13,24 +12,34 @@ def _nn(x):
 
 async def fetch_snapshot_rows(ib: IB, symbols: Iterable[str]) -> List[Dict]:
     """
-    Async-safe snapshot pull for a small list of symbols.
-    Uses asyncio.sleep (NOT ib.sleep) to avoid loop collisions.
+    Async snapshot pull for a small list of symbols using reqTickersAsync.
+    No manual sleeps, no streaming subscriptions, no cancelMktData churn.
     """
     symbols = list(symbols)
     now_utc = datetime.now(timezone.utc).isoformat()
 
     # Build ASX stock contracts
-    contracts = [Stock(sym, exchange='ASX', currency='AUD', primaryExchange='ASX') for sym in symbols]
+    contracts = [
+        Stock(sym, exchange="ASX", primaryExchange="ASX", currency="AUD")
+        for sym in symbols
+    ]
 
-    # Qualify contracts asynchronously
-    qualified_lists = await ib.qualifyContractsAsync(*contracts)
-    qualified = [c for sub in qualified_lists for c in (sub if isinstance(sub, list) else [sub])]
+    # Qualify contracts so IB knows their conIds
+    qualified_list = await ib.qualifyContractsAsync(*contracts)
+    # qualifyContractsAsync returns a list of lists; flatten and keep order
+    qualified = []
+    for q in qualified_list:
+        if isinstance(q, list):
+            qualified.extend(q)
+        else:
+            qualified.append(q)
 
-    # Request streaming mkt data (fast) then wait briefly
-    tickers = [ib.reqMktData(c, '', snapshot=False, regulatorySnapshot=False) for c in qualified]
+    # Guard: keep mapping symbol -> qualified contract
+    by_symbol = {c.symbol: c for c in qualified}
+    ordered_contracts = [by_symbol.get(sym) for sym in symbols]
 
-    # IMPORTANT: use asyncio.sleep here (NOT ib.sleep)
-    await asyncio.sleep(1.2)
+    # Request snapshot tickers in one async call
+    tickers = await ib.reqTickersAsync(*[c for c in ordered_contracts if c is not None])
 
     rows: List[Dict] = []
     for tk in tickers:
@@ -44,9 +53,5 @@ async def fetch_snapshot_rows(ib: IB, symbols: Iterable[str]) -> List[Dict]:
                 "Time UTC": now_utc,
             }
         )
-
-    # Cleanup
-    for tk in tickers:
-        ib.cancelMktData(tk)
 
     return rows

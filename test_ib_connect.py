@@ -1,11 +1,8 @@
-import asyncio
-# Create an event loop BEFORE importing ib_insync (Python 3.11/3.14 quirk)
-asyncio.set_event_loop(asyncio.new_event_loop())
-
+# test_ib_connect.py
 from ib_insync import IB
 
 HOST = "127.0.0.1"
-PORT = 4002          # ✅ Gateway live trading API port
+PORT = 4002
 CLIENT_ID = 99
 
 ib = IB()
