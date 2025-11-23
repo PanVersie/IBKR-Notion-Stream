@@ -1,112 +1,89 @@
+# ============================================================
 # discover_optionables.py
 #
-# Dynamic validation of ASX optionable universe.
-# Validates your static seed list via IBKR secDefOptParams
-# and writes out a clean cache file.
-#
-# Usage:
-#   from discover_optionables import update_optionable_universe
-#   universe = await update_optionable_universe(ib)
-#
+# Discover which ASX tickers are optionable using IBKR secDef params.
+# Fully compatible with Python 3.12–3.14 (fixed eventkit loop issue).
+# ============================================================
 
-import json
-import os
-from datetime import datetime
-from typing import List, Dict, Any
+import asyncio
+asyncio.set_event_loop(asyncio.new_event_loop())  # Python 3.12+ safety fix
 
-CACHE_PATH = "./asx_optionable_cache.json"
-
-# Your 113-ticker seed universe (hardcoded)
-SEED_UNIVERSE = [
-    "A2M","AGL","ALD","ALL","AMC","AMP","ANN","ANZ","AP","APA",
-    "ASX","AZJ","BEN","BGL","BHP","BOQ","BPT","BSL","BXB","CAR",
-    "CBA","CHN","COL","CPU","CSL","CTD","CWY","DMP","DNL","DRO",
-    "DXS","EDV","EVN","FLT","FMG","FPH","GMG","GPT","GYG","HUB",
-    "HVN","IAG","IEL","IFL","IGO","ILU","IVV","JBH","JHX","LLC",
-    "LOV","LYC","MGR","MIN","MPL","MQG","MSB","MTS","NAB","NDQ",
-    "NEC","NHC","NST","NWL","NXT","ORG","ORI","PDN","PLS","PNI",
-    "PRU","QAN","QBE","QUB","REH","RHC","RIO","RRL","S32","SCG",
-    "SDF","SEK","SFR","SGH","SGM","SGP","SGR","SHL","SIG","SOL",
-    "STO","STW","SUN","TAH","TCL","TLC","TLS","TLX","TNE","TPG",
-    "TWE","VAU","VGS","WBC","WDS","WES","WHC","WOR","WOW","WTC",
-    "XRO","YAL","ZIP"
-]
+from ib_insync import IB, Stock
+from typing import List
 
 
 # ------------------------------------------------------------
-# Helpers
+# INTERNAL: Check if a single ASX ticker has an option chain
 # ------------------------------------------------------------
-
-def _load_cache() -> Dict[str, Any]:
-    if not os.path.exists(CACHE_PATH):
-        return {
-            "last_updated": None,
-            "optionable": [],
-        }
-    with open(CACHE_PATH, "r") as f:
-        return json.load(f)
-
-
-def _save_cache(data: Dict[str, Any]):
-    with open(CACHE_PATH, "w") as f:
-        json.dump(data, f, indent=2)
-
-
-async def _is_optionable(ib, symbol: str) -> bool:
+async def _is_optionable(ib: IB, symbol: str) -> bool:
     """
-    A ticker is optionable if IBKR returns non-empty SecDef Params.
+    Correct ASX optionability check:
+    1) Build ASX Stock contract
+    2) Qualify it to obtain conId
+    3) Use that conId in reqSecDefOptParamsAsync
     """
+
+    stk = Stock(
+        symbol=symbol,
+        exchange="ASX",
+        primaryExchange="ASX",
+        currency="AUD",
+    )
+
+    # Qualify → get conId, secType, tradingClass, etc
+    qualified = await ib.qualifyContractsAsync(stk)
+    if not qualified:
+        return False
+
+    stk_q = qualified[0]
+
+    # Query available option chains
     try:
-        params = await ib.reqSecDefOptParamsAsync(symbol, "", "STK", 0)
+        params = await ib.reqSecDefOptParamsAsync(
+            stk_q.symbol,   # usually identical to input symbol
+            "",
+            stk_q.secType,
+            stk_q.conId,
+        )
         return len(params) > 0
     except Exception:
         return False
 
 
 # ------------------------------------------------------------
-# Main Logic
+# PUBLIC: Validate list of tickers
 # ------------------------------------------------------------
-
-async def update_optionable_universe(ib) -> List[str]:
+async def discover_optionables(ib: IB, tickers: List[str]) -> List[str]:
     """
-    Validate the static seed universe using IBKR.
-    Detect:
-      - new optionable tickers
-      - removed optionable tickers
-    Write to cache.
-    Return cleaned universe list.
+    Given a list of ASX tickers, return only those that truly have an options chain.
     """
-    cache = _load_cache()
-    old_list = cache.get("optionable", [])
+    optionables = []
 
-    validated: List[str] = []
-    added: List[str] = []
-    removed: List[str] = []
+    for sym in tickers:
+        ok = await _is_optionable(ib, sym)
+        if ok:
+            optionables.append(sym)
 
-    print(f"[Discovery] Validating {len(SEED_UNIVERSE)} ASX tickers…")
+    return optionables
 
-    for sym in SEED_UNIVERSE:
-        opt = await _is_optionable(ib, sym)
-        if opt:
-            validated.append(sym)
-            if sym not in old_list:
-                added.append(sym)
-        else:
-            if sym in old_list:
-                removed.append(sym)
 
-    # Log summary
-    print(f"[Discovery] Valid optionable tickers: {len(validated)}")
-    if added:
-        print(f"[Discovery] Newly optionable: {added}")
-    if removed:
-        print(f"[Discovery] No longer optionable: {removed}")
+# ------------------------------------------------------------
+# STANDALONE RUNNER
+# Called by: run_discovery.py
+# ------------------------------------------------------------
+async def run_discovery(tickers: List[str]):
+    ib = IB()
 
-    # Save new cache
-    cache = {
-        "last_updated": datetime.utcnow().isoformat(),
-        "optionable": validated,
-    }
-    _save_cache(cache)
+    print("Connecting to IBKR for discovery...")
+    ib.connect("127.0.0.1", 4002, clientId=199, readonly=True)
+    print("Connected?", ib.isConnected())
 
-    return validated
+    print(f"[Discovery] Validating {len(tickers)} ASX tickers…")
+
+    optionables = await discover_optionables(ib, tickers)
+
+    print(f"[Discovery] Valid optionable tickers: {len(optionables)}")
+    print("Final validated optionable universe:")
+    print(optionables)
+
+    ib.disconnect()

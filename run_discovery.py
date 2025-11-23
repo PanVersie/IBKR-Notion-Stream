@@ -1,16 +1,12 @@
 # run_discovery.py
+#
+# Executes the discovery process to identify which ASX tickers
+# actually have option chains on IBKR.
 
 import asyncio
-from ib_insync import IB
-from discover_optionables import update_optionable_universe
+from discover_optionables import run_discovery
+from asx_universe import ASX_UNIVERSE   # your 113-ticker list
 
-async def main():
-    ib = IB()
-    ib.connect("127.0.0.1", 4002, clientId=120, readonly=True)
 
-    updated_list = await update_optionable_universe(ib)
-    print("Final Universe:", updated_list)
-
-    ib.disconnect()
-
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(run_discovery(ASX_UNIVERSE))
