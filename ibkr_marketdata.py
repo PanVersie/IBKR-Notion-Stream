@@ -1,4 +1,8 @@
 # ibkr_marketdata.py
+#
+# Snapshot market data pull for equities using reqTickersAsync.
+# No streaming subscriptions, no manual sleeps, no cancelMktData.
+
 from datetime import timezone, datetime
 from typing import Iterable, List, Dict
 
@@ -13,7 +17,6 @@ def _nn(x):
 async def fetch_snapshot_rows(ib: IB, symbols: Iterable[str]) -> List[Dict]:
     """
     Async snapshot pull for a small list of symbols using reqTickersAsync.
-    No manual sleeps, no streaming subscriptions, no cancelMktData churn.
     """
     symbols = list(symbols)
     now_utc = datetime.now(timezone.utc).isoformat()
@@ -24,22 +27,25 @@ async def fetch_snapshot_rows(ib: IB, symbols: Iterable[str]) -> List[Dict]:
         for sym in symbols
     ]
 
-    # Qualify contracts so IB knows their conIds
+    # Qualify contracts to get valid conIds
     qualified_list = await ib.qualifyContractsAsync(*contracts)
-    # qualifyContractsAsync returns a list of lists; flatten and keep order
-    qualified = []
+
+    # qualifyContractsAsync returns a list of lists; flatten & keep order
+    qualified_flat = []
     for q in qualified_list:
         if isinstance(q, list):
-            qualified.extend(q)
+            qualified_flat.extend(q)
         else:
-            qualified.append(q)
+            qualified_flat.append(q)
 
-    # Guard: keep mapping symbol -> qualified contract
-    by_symbol = {c.symbol: c for c in qualified}
-    ordered_contracts = [by_symbol.get(sym) for sym in symbols]
+    by_symbol = {c.symbol: c for c in qualified_flat}
+    ordered_contracts = [by_symbol.get(sym) for sym in symbols if by_symbol.get(sym) is not None]
 
-    # Request snapshot tickers in one async call
-    tickers = await ib.reqTickersAsync(*[c for c in ordered_contracts if c is not None])
+    if not ordered_contracts:
+        return []
+
+    # Request snapshot tickers
+    tickers = await ib.reqTickersAsync(*ordered_contracts)
 
     rows: List[Dict] = []
     for tk in tickers:

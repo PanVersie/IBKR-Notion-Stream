@@ -1,4 +1,7 @@
 # smoke_snap.py
+#
+# Simple snapshot smoke: pull DEFAULT_TICKERS and print the rows.
+
 import asyncio
 
 from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr
@@ -9,9 +12,11 @@ from config import DEFAULT_TICKERS
 async def main():
     ib = await async_connect_ibkr()
     try:
-        print("Connecting... OK?", ib.isConnected())
+        print("Connected?", ib.isConnected())
         rows = await fetch_snapshot_rows(ib, DEFAULT_TICKERS)
-        print(rows)
+        print("Rows:")
+        for r in rows:
+            print("  ", r)
     finally:
         await async_disconnect_ibkr(ib)
         print("Disconnected.")

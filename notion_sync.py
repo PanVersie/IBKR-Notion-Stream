@@ -1,3 +1,6 @@
+# notion_sync.py
+#
+# Snapshot writer for the Market Snapshots DB in Notion.
 
 import os
 from datetime import datetime, timezone
@@ -7,7 +10,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 NOTION_API_KEY = os.getenv("NOTION_API_KEY")
-SNAP_DB_ID     = os.getenv("NOTION_DATABASE_ID")
+
+# Support both names for backward compatibility
+SNAP_DB_ID = os.getenv("NOTION_SNAPSHOT_DB_ID") or os.getenv("NOTION_DATABASE_ID")
 
 notion = Client(auth=NOTION_API_KEY)
 
@@ -24,9 +29,6 @@ def _get_title_prop_name(db: dict) -> str:
 def _ensure_snapshot_schema(db_id: str, title_prop: str) -> None:
     """
     Make sure critical properties have correct types.
-    - Keep whatever the current title prop is (don't try to rename it)
-    - Time UTC -> date
-    - Last/Bid/Ask -> number
     """
     desired = {
         "Time UTC": {"type": "date"},
@@ -34,7 +36,6 @@ def _ensure_snapshot_schema(db_id: str, title_prop: str) -> None:
         "Bid":      {"type": "number", "number": {"format": "number"}},
         "Ask":      {"type": "number", "number": {"format": "number"}},
     }
-    # Only send properties that either don't exist or are the wrong type
     current = notion.databases.retrieve(db_id)["properties"]
     patch: dict = {}
     for key, want in desired.items():
@@ -50,20 +51,17 @@ def _row_to_props(row: dict, title_prop: str) -> dict:
     Build Notion page properties from a snapshot row.
     Expected row keys: Symbol, Last, Bid, Ask, Time UTC
     """
-    # Title
     props = {
         title_prop: {
             "title": [{"type": "text", "text": {"content": row["Symbol"]}}],
         }
     }
-    # Numbers: guard None -> no property set
+
     for key in ("Last", "Bid", "Ask"):
         val = row.get(key)
         if val is not None:
             props[key] = {"number": float(val)}
 
-    # Date
-    # Expect ISO 8601 string; Notion wants { "start": iso_string }
     dt_str = row.get("Time UTC")
     if dt_str:
         props["Time UTC"] = {"date": {"start": dt_str}}
@@ -77,12 +75,11 @@ def upsert_rows(rows: list[dict]) -> dict:
     Uses (title) as the unique key.
     """
     if not SNAP_DB_ID:
-        raise RuntimeError("NOTION_DATABASE_ID missing")
+        raise RuntimeError("NOTION_SNAPSHOT_DB_ID or NOTION_DATABASE_ID missing")
 
     db = notion.databases.retrieve(SNAP_DB_ID)
     title_prop = _get_title_prop_name(db)
 
-    # Make sure schema is correct for the properties we use
     _ensure_snapshot_schema(SNAP_DB_ID, title_prop)
 
     # Cache existing pages {symbol_title_value: page_id}
@@ -105,7 +102,7 @@ def upsert_rows(rows: list[dict]) -> dict:
     created = updated = 0
     for r in rows:
         symbol = r["Symbol"]
-        props  = _row_to_props(r, title_prop)
+        props = _row_to_props(r, title_prop)
         if symbol in existing:
             notion.pages.update(page_id=existing[symbol], properties=props)
             updated += 1

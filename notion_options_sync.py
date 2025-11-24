@@ -1,3 +1,7 @@
+# notion_options_sync.py
+#
+# Write option rows into your Notion options DB.
+
 import os
 from typing import Any, Dict, List
 from datetime import datetime
@@ -7,18 +11,20 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
 def _get_client() -> Client:
     token = os.getenv("NOTION_API_KEY")
     if not token:
         raise RuntimeError("NOTION_API_KEY not set in .env")
     return Client(auth=token)
 
+
 def upsert_option_rows(option_rows: List[Dict[str, Any]]) -> Dict[str, int]:
     """
     Create properly mapped option rows for Pan's Notion DB.
+    Currently "create-only" (no upsert-by-key yet).
     """
     notion = _get_client()
-
     options_db_id = os.getenv("NOTION_OPTIONS_DB_ID")
 
     if not options_db_id:
@@ -32,7 +38,7 @@ def upsert_option_rows(option_rows: List[Dict[str, Any]]) -> Dict[str, int]:
             symbol = opt.get("Underlying")
             expiry = opt.get("Expiry")
             strike = opt.get("Strike")
-            right = opt.get("Right", "C")
+            right = opt.get("Right", "C")  # "C" or "P"
             price = opt.get("Underlying Price")
             conid = opt.get("ConId")
 
@@ -40,26 +46,24 @@ def upsert_option_rows(option_rows: List[Dict[str, Any]]) -> Dict[str, int]:
                 skipped += 1
                 continue
 
-            # 🧩 build Notion row mapping using your actual schema
             title_text = f"{symbol} {right} {strike or ''} {expiry or ''}".strip()
 
-            properties = {
+            properties: Dict[str, Any] = {
                 "Name": {"title": [{"text": {"content": title_text}}]},
-                # We'll wire the Underlying relation later once we have the page IDs
-                "Strike": {"number": strike or 0},
-                "Type": {"select": {"name": right}},
-                "Expiry": {"date": {"start": expiry}} if expiry else {},
-                "Underlying Price": {"number": price or 0},
+                "Strike": {"number": float(strike) if strike is not None else 0.0},
+                "Type": {"select": {"name": right}},  # your DB can map "C"/"P"
+                "Underlying Price": {"number": float(price) if price is not None else 0.0},
                 "Last Updated": {
                     "date": {"start": datetime.utcnow().isoformat()}
                 },
             }
 
-            # only include numeric fields that exist in your schema
+            if expiry:
+                properties["Expiry"] = {"date": {"start": expiry}}
+
             if conid:
                 properties["Source"] = {"select": {"name": str(conid)}}
 
-            # now create the page
             notion.pages.create(
                 parent={"database_id": options_db_id},
                 properties=properties,

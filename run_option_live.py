@@ -1,4 +1,8 @@
 # run_option_live.py
+#
+# Fetch a single ATM option for the first DEFAULT_TICKER
+# and push it into the Notion options DB.
+
 import asyncio
 
 from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr

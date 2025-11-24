@@ -1,4 +1,7 @@
 # option_chain.py
+#
+# IBKR ASX option snapshot: fetch one ATM-ish option row with filters.
+
 from datetime import datetime, timezone
 import logging
 from typing import Optional, Dict, Any
@@ -43,7 +46,11 @@ async def _get_opt_params_with_fallback(ib: IB, symbol: str):
 async def fetch_atm_option_row(ib: IB, symbol: str) -> Optional[Dict[str, Any]]:
     """
     Fetch ONE ATM-ish option row for the given ASX symbol.
-    Uses async-only ib_insync APIs (no ib.run, no manual loops).
+
+    Pure async ib_insync usage:
+    - qualifyContractsAsync
+    - reqTickersAsync
+    - no ib.run, no manual loops, no streaming subscriptions.
     """
 
     # ---- Qualify underlying -------------------------------------------------
@@ -80,7 +87,8 @@ async def fetch_atm_option_row(ib: IB, symbol: str) -> Optional[Dict[str, Any]]:
         logger.warning("[option_chain] No expiries/strikes for %s", resolved_sym)
         return None
 
-    expiry = expiries[0]  # earliest expiry for now
+    # Earliest expiry + "mid" strike as crude ATM-ish selection for now
+    expiry = expiries[0]
     mid_idx = len(strikes) // 2
     strike = float(strikes[mid_idx])
 
@@ -113,6 +121,7 @@ async def fetch_atm_option_row(ib: IB, symbol: str) -> Optional[Dict[str, Any]]:
     ask = float(tk_opt.ask) if tk_opt.ask is not None else None
     last = float(tk_opt.last) if tk_opt.last is not None else None
 
+    # Greeks and liquidity (if available)
     greeks = getattr(tk_opt, "modelGreeks", None)
     delta = float(greeks.delta) if greeks and greeks.delta is not None else None
     gamma = float(greeks.gamma) if greeks and greeks.gamma is not None else None
@@ -120,10 +129,12 @@ async def fetch_atm_option_row(ib: IB, symbol: str) -> Optional[Dict[str, Any]]:
     theta = float(greeks.theta) if greeks and greeks.theta is not None else None
     iv = float(greeks.impliedVol) if greeks and greeks.impliedVol is not None else None
 
-    # ---- TEMP: soften OI/Vol filter until you have real data ----------------
-    oi = 0
-    vol = 0
+    oi_raw = getattr(tk_opt, "optionOpenInterest", None)
+    vol_raw = getattr(tk_opt, "optionVolume", None)
+    oi = int(oi_raw) if oi_raw is not None else 0
+    vol = int(vol_raw) if vol_raw is not None else 0
 
+    # ---- Apply your strict filters ------------------------------------------
     if not allow_contract(
         underlying_price=underlying_price,
         bid=bid,
@@ -141,7 +152,8 @@ async def fetch_atm_option_row(ib: IB, symbol: str) -> Optional[Dict[str, Any]]:
     row = {
         "Name": f"{symbol} {expiry} {strike}C",
         "Underlying": symbol,
-        "Type": "Call",
+        "Right": "C",              # for notion_options_sync
+        "Type": "Call",           # human-readable
         "Strike": strike,
         "Expiry": expiry,
         "Bid": bid,

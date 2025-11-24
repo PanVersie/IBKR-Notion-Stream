@@ -1,6 +1,13 @@
 # ibkr_connect.py
+#
+# Single, correct async connection helper for IBKR using ib_insync.
+# - No manual event loop creation
+# - Uses connectAsync (async mode)
+# - Provides a small async-friendly disconnect wrapper
+
 import asyncio
 from ib_insync import IB
+
 
 async def async_connect_ibkr(
     host: str = "127.0.0.1",
@@ -10,7 +17,9 @@ async def async_connect_ibkr(
 ) -> IB:
     """
     Async, loop-safe IBKR connection helper.
-    Uses connectAsync and never touches the event loop manually.
+
+    Must be called from inside an asyncio event loop
+    (e.g. via asyncio.run(main())).
     """
     ib = IB()
     ib.RequestTimeout = 30
@@ -20,6 +29,7 @@ async def async_connect_ibkr(
     try:
         await ib.connectAsync(host, port, clientId=client_id, readonly=readonly)
     except asyncio.TimeoutError:
+        # If it timed out and is not connected, fail hard
         if not ib.isConnected():
             raise RuntimeError("Timed out connecting to IBKR API")
 
@@ -27,7 +37,7 @@ async def async_connect_ibkr(
         raise RuntimeError("Failed to connect to IBKR API")
 
     if readonly:
-        # 4 = delayed-frozen (safe for ASX delayed market data)
+        # 4 = delayed-frozen; good for ASX delayed data
         ib.reqMarketDataType(4)
 
     return ib
@@ -35,12 +45,11 @@ async def async_connect_ibkr(
 
 async def async_disconnect_ibkr(ib: IB) -> None:
     """
-    Async-friendly disconnect.
-    ib.disconnect() is synchronous but fast; we wrap it for consistency.
+    Async-friendly disconnect wrapper.
     """
     if ib is None:
         return
     if ib.isConnected():
         ib.disconnect()
-        # give ib_insync a tick to flush callbacks
+        # give ib_insync/eventkit a moment to flush callbacks
         await asyncio.sleep(0.05)

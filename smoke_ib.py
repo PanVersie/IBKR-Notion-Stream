@@ -1,4 +1,7 @@
 # smoke_ib.py
+#
+# Minimal async smoke test: can we connect & disconnect from IBKR?
+
 import asyncio
 from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr
 

@@ -1,4 +1,8 @@
 # run_discovery.py
+#
+# Executes the discovery process to identify which ASX tickers
+# actually have option chains on IBKR.
+
 import asyncio
 
 from asx_universe import ASX_UNIVERSE

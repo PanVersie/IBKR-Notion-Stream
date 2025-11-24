@@ -1,4 +1,7 @@
 # discover_optionables.py
+#
+# Check which ASX tickers have option chains, using an existing async IB instance.
+
 from typing import List
 
 from ib_insync import IB, Stock
@@ -39,7 +42,7 @@ async def discover_optionables(ib: IB, tickers: List[str]) -> List[str]:
         ok = await _is_optionable(ib, sym)
         if ok:
             optionables.append(sym)
-        # light pacing
+        # polite pacing against IBKR rate limits
         await asyncio.sleep(0.05)
 
     return optionables
