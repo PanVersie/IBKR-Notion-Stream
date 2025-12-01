@@ -1,15 +1,19 @@
 # smoke_opt.py  — Options “.E” smoke + filtering (ASX)
 #
 # NOTE: This is a smoke script only. It uses async_connect_ibkr
-# and a clean asyncio.run() entrypoint.
+# and a single event loop (no asyncio.run, no extra loops).
 
-import os
 import asyncio
-from typing import List, Tuple, Optional
 
-from dotenv import load_dotenv
-from ib_insync import IB, Stock, Option
-from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
+import os  # noqa: E402
+from typing import List, Tuple, Optional  # noqa: E402
+
+from dotenv import load_dotenv  # noqa: E402
+from ib_insync import IB, Stock, Option  # noqa: E402
+from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr  # noqa: E402
 
 load_dotenv()
 
@@ -162,7 +166,7 @@ async def fetch_eligible_for_symbol(ib: IB, sym: str) -> List[dict]:
     return out
 
 
-async def main_async():
+async def main_async() -> None:
     symbols = TICKERS
     ib = await async_connect_ibkr(readonly=True)
     try:
@@ -193,4 +197,4 @@ async def main_async():
 
 
 if __name__ == "__main__":
-    asyncio.run(main_async())
+    loop.run_until_complete(main_async())

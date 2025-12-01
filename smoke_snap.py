@@ -4,12 +4,15 @@
 
 import asyncio
 
-from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr
-from ibkr_marketdata import fetch_snapshot_rows
-from config import DEFAULT_TICKERS
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
+from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr  # noqa: E402
+from ibkr_marketdata import fetch_snapshot_rows  # noqa: E402
+from config import DEFAULT_TICKERS  # noqa: E402
 
 
-async def main():
+async def main() -> None:
     ib = await async_connect_ibkr()
     try:
         print("Connected?", ib.isConnected())
@@ -23,4 +26,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    loop.run_until_complete(main())

@@ -1,12 +1,12 @@
-# test_ib_connect.py
-#
-# Pure synchronous IBKR connectivity test. No asyncio, no loop hacks.
+import asyncio
+asyncio.set_event_loop(asyncio.new_event_loop())
 
 from ib_insync import IB
+from config import IB_HOST, IB_PORT, IB_CLIENT_ID
 
-HOST = "127.0.0.1"
-PORT = 4002          # Gateway live trading API port (adjust if needed)
-CLIENT_ID = 99
+HOST = IB_HOST
+PORT = IB_PORT
+CLIENT_ID = IB_CLIENT_ID
 
 ib = IB()
 ib.RequestTimeout = 10

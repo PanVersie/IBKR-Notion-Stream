@@ -4,16 +4,19 @@
 
 import asyncio
 
-from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr
-from ibkr_marketdata import fetch_snapshot_rows
-from notion_sync import upsert_rows
-from config import IB_HOST, IB_PORT, IB_CLIENT_ID, DEFAULT_TICKERS
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
+from ibkr_connect import async_connect_ibkr, async_disconnect_ibkr  # noqa: E402
+from ibkr_marketdata import fetch_snapshot_rows  # noqa: E402
+from notion_sync import upsert_rows  # noqa: E402
+from config import IB_HOST, IB_PORT, IB_CLIENT_ID, DEFAULT_TICKERS  # noqa: E402
 
 
-async def main():
+async def main() -> None:
     ib = await async_connect_ibkr(IB_HOST, IB_PORT, IB_CLIENT_ID, readonly=True)
     try:
-        print(f"Connected? {ib.isConnected()}")
+        print(f"Connected? {ib.isConnected()} (host={IB_HOST} port={IB_PORT} clientId={IB_CLIENT_ID})")
         rows = await fetch_snapshot_rows(ib, DEFAULT_TICKERS)
         print("Snapshot rows from IBKR:")
         for r in rows:
@@ -27,4 +30,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    loop.run_until_complete(main())
