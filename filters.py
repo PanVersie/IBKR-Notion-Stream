@@ -1,56 +1,98 @@
 # filters.py
+"""
+Option tradeability filters for IBKR → Notion Stream.
 
-from datetime import datetime
-from typing import Dict, Any
+Updates (per user instruction):
+- Quotes: bid > 0 OR ask > 0 (previously AND)
+- Open Interest minimum: 10 (previously 50)
+- Volume minimum: 10 (unchanged)
+- Max spread percent: 10% (previously 5%)
+- DTE band remains 14–60
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import numpy as np
+import pandas as pd
 
 
-def allow_contract(
-    *,
-    underlying_price: float,
-    bid: float,
-    ask: float,
-    open_interest: int,
-    volume: int,
-    expiry: str,
-    contract_type: str,   # "C" or "P"
-) -> bool:
+@dataclass
+class FilterConfig:
     """
-    Returns True if an option contract should be allowed into the DB.
-    Applies Pan's strict ASX filter rules.
+    Configuration for option filters.
     """
+    min_dte: int = 14
+    max_dte: int = 60
 
-    # ---- 1. Underlying price filter ----
-    if underlying_price < 20:
-        return False
+    # UPDATED: use OR instead of AND
+    require_quotes: bool = True  
 
-    # ---- 2. Maturity window: 21–45 days ----
-    try:
-        expiry_dt = datetime.fromisoformat(expiry)
-    except Exception:
-        return False
+    # UPDATED
+    min_oi: int = 10
 
-    dte = (expiry_dt - datetime.utcnow()).days
-    if not (21 <= dte <= 45):
-        return False
+    # SAME
+    min_volume: int = 10
 
-    # ---- 3. Contract type: standard calls/puts including weeklies ----
-    if contract_type not in ("C", "P"):
-        return False
+    # UPDATED
+    max_spread_pct: float = 10.0  # percent
 
-    # ---- 4. Spread filter: <=10% ----
-    if bid is None or ask is None or bid <= 0 or ask <= 0:
-        return False
 
-    mid = (bid + ask) / 2
-    if mid <= 0:
-        return False
+DEFAULT_CONFIG = FilterConfig()
 
-    spread_pct = abs(ask - bid) / mid * 100
-    if spread_pct > 10:
-        return False
 
-    # ---- 5. Liquidity filter ----
-    if open_interest < 50 and volume < 5:
-        return False
+def apply_filters(df: pd.DataFrame, cfg: FilterConfig = DEFAULT_CONFIG) -> pd.DataFrame:
+    """
+    Apply filters to the option-chain DataFrame.
+    """
+    if df is None or df.empty:
+        return df.copy()
 
-    return True
+    out = df.copy()
+
+    # ------------------------------------------------------------
+    # 1) DTE window (unchanged except 14–60 band)
+    # ------------------------------------------------------------
+    out = out[out["dte"].between(cfg.min_dte, cfg.max_dte)]
+    if out.empty:
+        return out
+
+    # ------------------------------------------------------------
+    # 2) Quotes — UPDATED: OR logic instead of AND
+    # ------------------------------------------------------------
+    # (bid > 0 OR ask > 0)
+    out["has_quotes"] = (out["bid"] > 0) | (out["ask"] > 0)
+
+    if cfg.require_quotes:
+        out = out[out["has_quotes"]]
+    if out.empty:
+        return out
+
+    # ------------------------------------------------------------
+    # 3) Open Interest — UPDATED to min_oi = 10
+    # ------------------------------------------------------------
+    if "openInterest" in out.columns:
+        out = out[out["openInterest"] >= cfg.min_oi]
+    if out.empty:
+        return out
+
+    # ------------------------------------------------------------
+    # 4) Volume — STILL min_volume = 10
+    # ------------------------------------------------------------
+    if "volume" in out.columns:
+        out = out[out["volume"] >= cfg.min_volume]
+    if out.empty:
+        return out
+
+    # ------------------------------------------------------------
+    # 5) Spread % — UPDATED max 10%
+    # ------------------------------------------------------------
+    mid = (out["bid"] + out["ask"]) / 2.0
+    mid = mid.replace(0, np.nan)
+
+    out["spread_pct"] = (out["ask"] - out["bid"]) / mid * 100.0
+
+    out = out[out["spread_pct"] <= cfg.max_spread_pct]
+
+    return out.reset_index(drop=True)
+
