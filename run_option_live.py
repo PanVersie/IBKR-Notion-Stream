@@ -8,33 +8,29 @@ Flow (per symbol):
   3. Fetch a live-ish underlying price.
   4. Request option chain definitions via reqSecDefOptParams.
   5. Build a meta DataFrame of all (expiry, right, strike, dte).
-  6. Use option_chain.select_window_around_atm to pick ATM ±10 strikes for up to 2 expiries.
+  6. Select ATM ±10 strikes across ALL expiries in 14–60 DTE.
   7. Qualify those option contracts and request market data.
-  8. Build a DataFrame with bid/ask/volume/openInterest.
-  9. Apply strict filters (DTE 14–60).
- 10. Push survivors to Notion.
-
-This file is self-contained on top of ibkr_connect, option_chain, filters, and notion_sync.
+  8. Apply tradeability filters.
+  9. Push survivors to Notion Option Chains DB.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime
-from typing import List, Tuple, Dict
+from datetime import date, datetime, UTC
+from typing import List, Tuple, Dict, Any
 
 import pandas as pd
 
 # --- Python 3.14 asyncio compatibility ---------------------------------------
-# Ensure there is a current event loop before importing ib_insync.
 try:
     asyncio.get_event_loop()
 except RuntimeError:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-from ib_insync import IB, Stock, Option  # import AFTER loop is set
+from ib_insync import IB, Stock, Option
 
 from ibkr_connect import get_ibkr_client
 from option_chain import select_window_around_atm
@@ -52,7 +48,6 @@ log = logging.getLogger(__name__)
 # Symbols to scan this run
 SYMBOLS: List[str] = [
     "BHP",
-    # add more later
 ]
 
 
@@ -61,12 +56,7 @@ SYMBOLS: List[str] = [
 # ---------------------------------------------------------------------------
 
 def make_asx_stock(symbol: str) -> Stock:
-    """
-    Build an ASX stock contract for the given symbol.
-
-    Uses exchange='ASX', primaryExchange='ASX', currency='AUD' to match
-    the contract shape you've already seen.
-    """
+    """Build an ASX stock contract."""
     return Stock(
         symbol=symbol,
         exchange="ASX",
@@ -74,18 +64,11 @@ def make_asx_stock(symbol: str) -> Stock:
         currency="AUD",
     )
 
+
 def get_underlying_price(ib: IB, stock: Stock, retries: int = 3, delay: float = 1.0) -> float:
     """
-    Get a usable underlying price for the stock via real-time market data.
-
-    Tries up to `retries` times, waiting `delay` seconds between attempts.
-
-    We accept the first > 0 price from:
-        - ticker.last
-        - ticker.close
-        - ticker.marketPrice()
-
-    If no positive price is found after all retries, raises RuntimeError.
+    Return the first usable live price (last/close/marketPrice),
+    otherwise raise RuntimeError after retries.
     """
     for attempt in range(1, retries + 1):
         ticker = ib.reqMktData(stock, "", False, False)
@@ -100,11 +83,10 @@ def get_underlying_price(ib: IB, stock: Stock, retries: int = 3, delay: float = 
         if candidates:
             price = float(candidates[0])
             log.info(
-                "%s: underlying price = %.4f (attempt %d, from %s)",
+                "%s: underlying price = %.4f (attempt %d, from last/close/marketPrice)",
                 stock.symbol,
                 price,
                 attempt,
-                "last/close/marketPrice",
             )
             ib.cancelMktData(stock)
             return price
@@ -121,91 +103,90 @@ def get_underlying_price(ib: IB, stock: Stock, retries: int = 3, delay: float = 
 
     raise RuntimeError(f"Could not get a valid price for {stock.symbol}")
 
+
 def _parse_expiry_to_date(expiry: str) -> date:
-    """
-    Convert IBKR expiry string to a date:
-      - 'YYYYMMDD' → date
-      - 'YYYY-MM-DD' → date
-    """
     expiry = expiry.strip()
     if "-" in expiry:
         return datetime.strptime(expiry, "%Y-%m-%d").date()
     return datetime.strptime(expiry, "%Y%m%d").date()
 
 
-def _compute_dte(expiry_str: str, today: date | None = None) -> int:
-    if today is None:
-        today = date.today()
-    d = _parse_expiry_to_date(expiry_str)
-    return (d - today).days
-
-
-def build_option_chain_meta(ib: IB, stock: Stock) -> pd.DataFrame:
+def build_option_chain_meta(ib: IB, stock: Stock) -> tuple[pd.DataFrame, Any]:
     """
-    Use reqSecDefOptParams to build a 'meta' option chain for the underlying.
-
-    Returns a DataFrame with at least:
-      - symbol, expiry (string), right, strike, dte, conId (None initially)
+    Hit reqSecDefOptParams → produce full meta chain for ETOs.
     """
-    [qualified_stock] = ib.qualifyContracts(stock)
-    log.info(f"{stock.symbol}: qualified stock conId={qualified_stock.conId}")
+    # Ensure valid conId
+    if not getattr(stock, "conId", 0):
+        qualified = ib.qualifyContracts(stock)
+        if not qualified:
+            raise RuntimeError(f"Could not qualify underlying {stock.symbol}")
+        stock = qualified[0]
+        log.info("%s: qualified stock conId=%s", stock.symbol, stock.conId)
 
-    params_list = ib.reqSecDefOptParams(
-        underlyingSymbol=qualified_stock.symbol,
-        futFopExchange="",
-        underlyingSecType=qualified_stock.secType,
-        underlyingConId=qualified_stock.conId,
+    # Request ASX option parameters
+    chains = ib.reqSecDefOptParams(
+        stock.symbol,
+        "",
+        stock.secType,
+        stock.conId,
     )
 
-    if not params_list:
-        raise RuntimeError(f"{stock.symbol}: reqSecDefOptParams returned no data")
+    if not chains:
+        log.warning("%s: no option params returned.", stock.symbol)
+        raise RuntimeError(f"No option params for {stock.symbol}")
 
-    # Prefer ASX params if available; otherwise fall back to first.
+    # Prefer ASX chain
     params = None
-    for p in params_list:
-        if getattr(p, "exchange", "").upper() == "ASX":
-            params = p
+    for c in chains:
+        if c.exchange == "ASX":
+            params = c
             break
     if params is None:
-        params = params_list[0]
+        params = chains[0]
 
-    # OptionChain DOES NOT have `secType`, just log the exchange
+    # Log chain summary
     log.info(
-        f"{stock.symbol}: using option params (exchange={params.exchange})"
+        "%s: optionability — exchange=%s tradingClass=%s multiplier=%s expiries=%d strikes=%d",
+        stock.symbol,
+        params.exchange,
+        getattr(params, "tradingClass", "?"),
+        params.multiplier,
+        len(params.expirations),
+        len(params.strikes),
     )
 
-    expirations = sorted(params.expirations)
-    strikes = sorted(params.strikes)
+    # Build meta chain
+    rows: list[dict] = []
+    today = datetime.now(UTC).date()  # FIXED
 
-    if not expirations or not strikes:
-        raise RuntimeError(
-            f"{stock.symbol}: No expirations or strikes in secDefOptParams."
-        )
+    for expiry_str in sorted(params.expirations):
+        expiry_date = datetime.strptime(expiry_str, "%Y%m%d").date()
+        dte = (expiry_date - today).days
 
-    today = date.today()
-    rows: List[Dict] = []
-
-    for exp in expirations:
-        dte = _compute_dte(exp, today=today)
-        for right in ("C", "P"):
-            for strike in strikes:
+        for strike in params.strikes:
+            for right in ("C", "P"):
                 rows.append(
                     {
-                        "symbol": qualified_stock.symbol,
-                        "expiry": exp,
+                        "symbol": stock.symbol,
+                        "expiry": expiry_date,
+                        "lastTradeDateOrContractMonth": expiry_str,
                         "right": right,
                         "strike": float(strike),
                         "dte": dte,
-                        "conId": None,
                     }
                 )
 
-    df = pd.DataFrame(rows)
+    meta_df = pd.DataFrame(rows)
+
     log.info(
-        f"{stock.symbol}: built meta chain: {len(df)} contracts "
-        f"({len(expirations)} expiries, {len(strikes)} strikes)"
+        "%s: built meta chain: %d contracts (%d expiries, %d strikes)",
+        stock.symbol,
+        len(meta_df),
+        len(params.expirations),
+        len(params.strikes),
     )
-    return df
+
+    return meta_df, params
 
 
 def qualify_option_window(
@@ -213,12 +194,7 @@ def qualify_option_window(
     window_df: pd.DataFrame,
     exchange: str = "ASX",
 ) -> Tuple[pd.DataFrame, List[Option]]:
-    """
-    Given the ATM-window meta DataFrame, qualify the corresponding IB option contracts.
-
-    Returns:
-        (window_df_with_conIds, qualified_contracts)
-    """
+    """Qualify all contracts in the ATM window."""
     if window_df.empty:
         return window_df, []
 
@@ -226,7 +202,7 @@ def qualify_option_window(
     for _, row in window_df.iterrows():
         opt = Option(
             symbol=row["symbol"],
-            lastTradeDateOrContractMonth=row["expiry"],
+            lastTradeDateOrContractMonth=row["lastTradeDateOrContractMonth"],
             strike=float(row["strike"]),
             right=row["right"],
             exchange=exchange,
@@ -234,11 +210,10 @@ def qualify_option_window(
         )
         contracts.append(opt)
 
-    qualified_contracts = ib.qualifyContracts(*contracts)
+    qualified = ib.qualifyContracts(*contracts)
 
-    # Map back conIds by (expiry, right, strike)
     conid_map: Dict[Tuple[str, str, float], int] = {}
-    for qc in qualified_contracts:
+    for qc in qualified:
         key = (
             qc.lastTradeDateOrContractMonth,
             qc.right,
@@ -247,9 +222,13 @@ def qualify_option_window(
         conid_map[key] = qc.conId
 
     window_df = window_df.copy()
-    con_ids: List[int | None] = []
+    con_ids = []
     for _, row in window_df.iterrows():
-        key = (row["expiry"], row["right"], float(row["strike"]))
+        key = (
+            row["lastTradeDateOrContractMonth"],
+            row["right"],
+            float(row["strike"]),
+        )
         con_ids.append(conid_map.get(key))
 
     window_df["conId"] = con_ids
@@ -258,11 +237,9 @@ def qualify_option_window(
     window_df = window_df[window_df["conId"].notna()].reset_index(drop=True)
     after = len(window_df)
 
-    log.info(
-        f"{window_df['symbol'].iloc[0]}: qualified {after}/{before} contracts in window"
-    )
+    log.info(f"{window_df['symbol'].iloc[0]}: qualified {after}/{before} contracts in window")
 
-    return window_df, qualified_contracts
+    return window_df, qualified
 
 
 def request_market_data_for_window(
@@ -270,41 +247,22 @@ def request_market_data_for_window(
     window_df: pd.DataFrame,
     contracts: List[Option],
 ) -> pd.DataFrame:
-    """
-    Request live market data for each option in the window and
-    return a DataFrame with bid/ask/volume/openInterest.
-
-    NOTE:
-      - OI / volume from streaming data may be missing or NaN; we default to 0.
-    """
+    """Pull bid/ask/vol/OI for the qualified window."""
     if window_df.empty or not contracts:
         return pd.DataFrame(
-            columns=list(window_df.columns) + ["bid", "ask", "volume", "openInterest"]
+            list(window_df.columns) + ["bid", "ask", "volume", "openInterest"]
         )
 
     tickers = [ib.reqMktData(c, "", False, False) for c in contracts]
-    ib.sleep(2.0)  # give IBKR time to deliver ticks
+    ib.sleep(2.0)
 
-    rows: List[Dict] = []
+    rows = []
     for row, ticker in zip(window_df.itertuples(index=False), tickers):
-        # Bid / ask: treat None/NaN as -1.0 (meaning "no quote")
-        bid = ticker.bid
-        ask = ticker.ask
-
-        if bid is None or (isinstance(bid, float) and pd.isna(bid)):
-            bid = -1.0
-        if ask is None or (isinstance(ask, float) and pd.isna(ask)):
-            ask = -1.0
-
-        # Volume: treat None/NaN as 0
-        volume = ticker.volume
-        if volume is None or (isinstance(volume, float) and pd.isna(volume)):
-            volume = 0
-
-        # Open interest: may not exist, None, or NaN → 0
+        bid = ticker.bid if ticker.bid not in (None, float("nan")) else -1.0
+        ask = ticker.ask if ticker.ask not in (None, float("nan")) else -1.0
+        vol = ticker.volume if ticker.volume not in (None, float("nan")) else 0
         oi = getattr(ticker, "openInterest", 0)
-        if oi is None or (isinstance(oi, float) and pd.isna(oi)):
-            oi = 0
+        oi = oi if oi not in (None, float("nan")) else 0
 
         rows.append(
             {
@@ -314,22 +272,22 @@ def request_market_data_for_window(
                 "strike": row.strike,
                 "dte": row.dte,
                 "conId": row.conId,
-                "bid": float(bid),
-                "ask": float(ask),
-                "volume": int(volume),
-                "openInterest": int(oi),
+                "lastTradeDateOrContractMonth": row.lastTradeDateOrContractMonth,
+                "bid": bid,
+                "ask": ask,
+                "volume": vol,
+                "openInterest": oi,
             }
         )
 
     for c in contracts:
         ib.cancelMktData(c)
 
-    df = pd.DataFrame(rows)
-    return df
+    return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------------------
-# Main per-symbol pipeline
+# Main Symbol Pipeline
 # ---------------------------------------------------------------------------
 
 def process_symbol(symbol: str) -> pd.DataFrame:
@@ -338,98 +296,91 @@ def process_symbol(symbol: str) -> pd.DataFrame:
 
     log.info("Processing symbol: %s", symbol)
 
-    # 1) Build full meta chain first (does NOT depend on live price)
-    meta_df = build_option_chain_meta(ib, stock)
+    # Build meta chain
+    meta_df, params = build_option_chain_meta(ib, stock)
     if meta_df.empty:
         log.warning("%s: empty meta chain.", symbol)
         return meta_df
 
     log.info("%s: raw chain count = %d", symbol, len(meta_df))
 
-    # 2) Try to get a live underlying price; fall back to median strike in 14–60 DTE
+    # Underlying price or fallback median strike
     try:
         underlying_price = get_underlying_price(ib, stock)
     except RuntimeError as e:
         eligible = meta_df[(meta_df["dte"] >= 14) & (meta_df["dte"] <= 60)]
         if eligible.empty:
-            log.error(
-                "%s: %s and no contracts in DTE range [14, 60]; aborting.",
-                symbol,
-                e,
-            )
+            log.error("%s: %s and no valid DTE contracts.", symbol, e)
             raise
 
-        fallback_price = float(eligible["strike"].median())
-        underlying_price = fallback_price
+        fallback = float(eligible["strike"].median())
+        underlying_price = fallback
         log.warning(
-            "%s: %s – using median strike %.4f from DTE [14, 60] as fallback underlying price",
+            "%s: %s – using median strike %.4f as fallback underlying",
             symbol,
             e,
-            underlying_price,
+            fallback,
         )
 
-    # 3) Select ATM ±10 strikes for ALL expiries in [14, 60] DTE
+    # Select ATM ±10 strikes across **ALL** expiries in range
     window_meta = select_window_around_atm(
         meta_df,
         underlying_price=underlying_price,
         strikes_each_side=10,
-        max_expiries=2,  # ignored by current implementation
+        max_expiries=2,
         min_dte=14,
         max_dte=60,
     )
 
     if window_meta.empty:
-        log.warning("%s: ATM window is empty.", symbol)
+        log.warning("%s: ATM window empty.", symbol)
         return window_meta
 
     log.info("%s: window count (meta) = %d", symbol, len(window_meta))
 
-    # 4) Qualify option contracts for that window (sec-def check)
-    window_with_conid, qualified_contracts = qualify_option_window(ib, window_meta)
-    if window_with_conid.empty:
-        log.warning("%s: no contracts qualified in ATM window.", symbol)
-        return window_with_conid
+    # Qualify contracts
+    window_q, qualified = qualify_option_window(ib, window_meta)
+    if window_q.empty:
+        log.warning("%s: no qualified contracts.", symbol)
+        return window_q
 
-    log.info("%s: window after qualification = %d", symbol, len(window_with_conid))
+    log.info("%s: window after qualification = %d", symbol, len(window_q))
 
-    # 5) Request market data for qualified contracts
-    md_df = request_market_data_for_window(ib, window_with_conid, qualified_contracts)
+    # Market data
+    md_df = request_market_data_for_window(ib, window_q, qualified)
     if md_df.empty:
-        log.warning("%s: no market data for window contracts.", symbol)
+        log.warning("%s: no market data received.", symbol)
         return md_df
 
     log.info("%s: window with market data = %d", symbol, len(md_df))
 
-    # 5.5) Sanity check: any usable quotes at all?
-    has_any_quote = md_df[(md_df["bid"] > 0) | (md_df["ask"] > 0)]
-    if has_any_quote.empty:
+    # Any quotes at all?
+    if md_df[(md_df["bid"] > 0) | (md_df["ask"] > 0)].empty:
         log.warning(
-            "%s: all %d contracts in window have no usable quotes "
-            "(bid<=0 and ask<=0). Likely TWS / ASX data issue; skipping filters.",
+            "%s: all contracts have zero quotes. Likely TWS/ASX data issue.",
             symbol,
-            len(md_df),
         )
         return md_df.iloc[0:0]
 
-    # 6) Apply filters (including DTE 14–60, quotes/OI/volume/spread)
-    filtered_df = apply_filters(md_df, cfg=DEFAULT_CONFIG)
+    # Apply filters
+    filtered = apply_filters(md_df, cfg=DEFAULT_CONFIG)
+
     log.info(
-        "%s: survived filters = %d (from %d in window, %d total chain)",
+        "%s: survived filters = %d (from %d window, %d total)",
         symbol,
-        len(filtered_df),
+        len(filtered),
         len(md_df),
         len(meta_df),
     )
 
-    if filtered_df.empty:
+    if filtered.empty:
         log.warning("%s: no contracts survived filters.", symbol)
-        return filtered_df
+        return filtered
 
-    # 7) Push survivors to Notion Option Chains DB
-    push_options_to_notion(filtered_df)
-    log.info("%s: pushed %d contracts to Notion.", symbol, len(filtered_df))
+    push_options_to_notion(filtered)
+    log.info("%s: pushed %d contracts to Notion.", symbol, len(filtered))
 
-    return filtered_df
+    return filtered
 
 
 def main() -> None:
