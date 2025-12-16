@@ -16,6 +16,23 @@ from notion_sync import upsert_rows
 from config import IB_HOST, IB_PORT, IB_CLIENT_ID, DEFAULT_TICKERS
 from utils.logging_setup import setup_logging
 
+# ---------------------------------------------------------------------------
+# Symbols to scan
+# ---------------------------------------------------------------------------
+
+SYMBOLS: list[str] = [
+    # Your ASX universe list ↓
+    "AGL", "ALD", "ALL", "AMC", "AMP", "ANZ", "APA", "APX", "ARB", "ASX",
+    "AZJ", "BHP", "BPT", "BRN", "BSL", "CBA", "CCL", "CHC", "CIM", "COL",
+    "CPU", "CSR", "CSL", "CTX", "CWY", "DMP", "DOW", "EVN", "FMG", "FPH",
+    "GMG", "GOZ", "GPT", "HVN", "IAG", "IPL", "JHX", "LLC", "LYC", "MGR",
+    "MIN", "MPL", "MQG", "NAB", "NCM", "NST", "ORG", "ORI", "OSH", "OZL",
+    "PME", "PMV", "QAN", "QBE", "REA", "REH", "RHC", "RIO", "RMD", "SBM",
+    "SCG", "SEK", "SGP", "SHL", "S32", "SOL", "STO", "SUN", "SYD", "TCL",
+    "TLS", "TNE", "TPM", "URW", "VAS", "WBC", "WES", "WHC", "WOR", "WOW",
+    "WPL", "XRO"
+]
+
 
 async def run_once() -> None:
     setup_logging("INFO")

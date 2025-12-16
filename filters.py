@@ -1,98 +1,118 @@
 # filters.py
 """
-Option tradeability filters for IBKR → Notion Stream.
+Option filtering logic for IBKR → Notion Stream.
 
-Updates (per user instruction):
-- Quotes: bid > 0 OR ask > 0 (previously AND)
-- Open Interest minimum: 10 (previously 50)
-- Volume minimum: 10 (unchanged)
-- Max spread percent: 10% (previously 5%)
-- DTE band remains 14–60
+Design goals:
+- Centralised, explicit filter rules
+- Conservative but not overly restrictive
+- Compatible with run_option_live.py expectations
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import numpy as np
-import pandas as pd
+from typing import Any
 
+
+# ---------------------------------------------------------------------------
+# Filter configuration
+# ---------------------------------------------------------------------------
 
 @dataclass
 class FilterConfig:
-    """
-    Configuration for option filters.
-    """
-    min_dte: int = 14
-    max_dte: int = 60
+    # DTE bounds
+    min_dte: int = 7
+    max_dte: int = 90
 
-    # UPDATED: use OR instead of AND
-    require_quotes: bool = True  
+    # Liquidity (RELAXED)
+    min_open_interest: int = 0      # was too restrictive before
+    min_volume: int = 0             # allow 0, we’ll score later
 
-    # UPDATED
-    min_oi: int = 10
+    # Spread control
+    max_spread_pct: float = 0.40    # 40% max bid/ask spread
 
-    # SAME
-    min_volume: int = 10
+    # Price sanity
+    min_bid: float = 0.01
+    min_ask: float = 0.01
 
-    # UPDATED
-    max_spread_pct: float = 10.0  # percent
+    # Ignore obviously broken quotes
+    reject_zero_bid_ask: bool = True
 
 
+# Default config used everywhere unless overridden
 DEFAULT_CONFIG = FilterConfig()
 
 
-def apply_filters(df: pd.DataFrame, cfg: FilterConfig = DEFAULT_CONFIG) -> pd.DataFrame:
+# ---------------------------------------------------------------------------
+# Core filter logic (single source of truth)
+# ---------------------------------------------------------------------------
+
+def passes_filters(row: Any, cfg: FilterConfig = DEFAULT_CONFIG) -> bool:
     """
-    Apply filters to the option-chain DataFrame.
+    Return True if an option row passes all filters.
+
+    `row` is expected to behave like a pandas Series.
     """
-    if df is None or df.empty:
-        return df.copy()
 
-    out = df.copy()
+    try:
+        dte = int(row.get("dte", 0))
+        bid = float(row.get("bid", 0) or 0)
+        ask = float(row.get("ask", 0) or 0)
+        oi = int(row.get("openInterest", 0) or 0)
+        vol = int(row.get("volume", 0) or 0)
+    except Exception:
+        return False
 
-    # ------------------------------------------------------------
-    # 1) DTE window (unchanged except 14–60 band)
-    # ------------------------------------------------------------
-    out = out[out["dte"].between(cfg.min_dte, cfg.max_dte)]
-    if out.empty:
-        return out
+    # --- DTE ---------------------------------------------------------------
+    if dte < cfg.min_dte or dte > cfg.max_dte:
+        return False
 
-    # ------------------------------------------------------------
-    # 2) Quotes — UPDATED: OR logic instead of AND
-    # ------------------------------------------------------------
-    # (bid > 0 OR ask > 0)
-    out["has_quotes"] = (out["bid"] > 0) | (out["ask"] > 0)
+    # --- Bid / Ask sanity --------------------------------------------------
+    if cfg.reject_zero_bid_ask:
+        if bid <= 0 or ask <= 0:
+            return False
 
-    if cfg.require_quotes:
-        out = out[out["has_quotes"]]
-    if out.empty:
-        return out
+    if bid < cfg.min_bid or ask < cfg.min_ask:
+        return False
 
-    # ------------------------------------------------------------
-    # 3) Open Interest — UPDATED to min_oi = 10
-    # ------------------------------------------------------------
-    if "openInterest" in out.columns:
-        out = out[out["openInterest"] >= cfg.min_oi]
-    if out.empty:
-        return out
+    # --- Spread check ------------------------------------------------------
+    mid = (bid + ask) / 2
+    if mid <= 0:
+        return False
 
-    # ------------------------------------------------------------
-    # 4) Volume — STILL min_volume = 10
-    # ------------------------------------------------------------
-    if "volume" in out.columns:
-        out = out[out["volume"] >= cfg.min_volume]
-    if out.empty:
-        return out
+    spread_pct = (ask - bid) / mid
+    if spread_pct > cfg.max_spread_pct:
+        return False
 
-    # ------------------------------------------------------------
-    # 5) Spread % — UPDATED max 10%
-    # ------------------------------------------------------------
-    mid = (out["bid"] + out["ask"]) / 2.0
-    mid = mid.replace(0, np.nan)
+    # --- Liquidity (soft filters for now) ---------------------------------
+    if oi < cfg.min_open_interest:
+        return False
 
-    out["spread_pct"] = (out["ask"] - out["bid"]) / mid * 100.0
+    if vol < cfg.min_volume:
+        return False
 
-    out = out[out["spread_pct"] <= cfg.max_spread_pct]
+    return True
 
-    return out.reset_index(drop=True)
 
+# ---------------------------------------------------------------------------
+# Wrapper expected by run_option_live.py
+# ---------------------------------------------------------------------------
+
+def apply_filters(df, cfg: FilterConfig = DEFAULT_CONFIG):
+    """
+    Apply passes_filters() across a DataFrame.
+
+    This function exists to match run_option_live.py imports.
+    """
+    if df is None or len(df) == 0:
+        return df
+
+    try:
+        import pandas as pd
+        if isinstance(df, pd.DataFrame):
+            mask = df.apply(lambda r: passes_filters(r, cfg), axis=1)
+            return df[mask].reset_index(drop=True)
+    except Exception:
+        pass
+
+    return df
